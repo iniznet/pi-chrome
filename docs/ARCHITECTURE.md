@@ -62,6 +62,11 @@ Bridge connection alone is not enough. Chrome control stays locked until current
 
 Authorization expires after configured duration, on `/chrome revoke`, or when Pi exits.
 
+Auto-authorize is opt-in and off by default: `piChrome.autoAuthorize: true` in settings.json
+(or `PI_CHROME_AUTO_AUTHORIZE=1`) grants each new session at startup; `PI_CHROME_AUTO_AUTHORIZE=0`
+overrides settings. `/chrome autoauth on|off|toggle|status` writes the setting and applies it to
+the current session.
+
 ## Unpacked extension choice
 
 `pi-chrome` ships browser extension source as an unpacked folder on purpose:
