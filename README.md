@@ -141,6 +141,7 @@ Safety properties:
 - Bridge rejects browser-origin command requests, so ordinary web pages cannot drive it through CORS.
 - Each Pi session gets its own automation target; user tabs/windows are not closed by cleanup.
 - `/chrome revoke` closes only calling session's automation target.
+- Auto-authorize is opt-in: `/chrome autoauth on` (or `piChrome.autoAuthorize: true`, or `PI_CHROME_AUTO_AUTHORIZE=1`) grants each new session automatically. Off by default; `PI_CHROME_AUTO_AUTHORIZE=0` overrides settings.
 
 ### Trust model
 
@@ -183,6 +184,7 @@ Security details: [`SECURITY.md`](./SECURITY.md). Architecture details: [`docs/A
 /chrome status              # connection + auth + background state
 /chrome authorize [duration]
 /chrome revoke
+/chrome autoauth [on|off|toggle|status]  # auto-authorize every new session (opt-in)
 /chrome history [n|replay <idx>]   # per-session action log (default 10, max 50) + replay
 /chrome background on       # default: don't steal focus
 /chrome background off      # watch mode: activate tabs, still never take the OS foreground

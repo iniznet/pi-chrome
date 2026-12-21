@@ -808,6 +808,55 @@ export function diffDigests(before: SnapshotDigest, after: SnapshotDigest): { li
 // Auth-state transitions (authorize -> active, expiry -> locked, revoke clears)
 // ---------------------------------------------------------------------------
 
+export type AutoAuthorizeSource = "env" | "settings" | "none";
+
+/**
+ * Resolve the auto-authorize switch. When enabled, every session is granted
+ * chrome control at startup WITHOUT any interactive confirmation — an explicit
+ * convenience/trust trade-off the user opted into. Env wins over settings.
+ * Truthy forms: 1/true/yes/on; "off/0/false/no" explicitly disables even when
+ * settings enable it (env override for one-off runs).
+ */
+export function resolveAutoAuthorize(envValue: string | undefined, settingsValue: unknown): { enabled: boolean; source: AutoAuthorizeSource } {
+	const env = (envValue ?? "").trim().toLowerCase();
+	if (env === "1" || env === "true" || env === "yes" || env === "on") return { enabled: true, source: "env" };
+	if (env === "0" || env === "false" || env === "no" || env === "off") return { enabled: false, source: "env" };
+	if (settingsValue === true) return { enabled: true, source: "settings" };
+	if (settingsValue === false || settingsValue === undefined || settingsValue === null) return { enabled: false, source: "none" };
+	if (typeof settingsValue === "string") {
+		const s = settingsValue.trim().toLowerCase();
+		if (s === "1" || s === "true" || s === "yes" || s === "on") return { enabled: true, source: "settings" };
+	}
+	return { enabled: false, source: "none" };
+}
+
+/** The action /chrome autoauth should take after resolving env + settings + argument. */
+export interface AutoAuthDecision {
+	action: "enable" | "disable";
+	/** Where the decision came from: the parsed argument. */
+	argLabel: string;
+	/** Current effective state BEFORE the change (env override included). */
+	effectiveNow: boolean;
+	/** True when an env override makes the persisted change ineffective for THIS session. */
+	envOverridden: boolean;
+}
+
+/**
+ * Parse the /chrome autoauth argument into a decision. Pure so the command stays
+ * thin and the rules stay testable: env sets the session-effective truth, the
+ * argument sets the persisted default.
+ */
+export function decideAutoAuth(argRaw: string, envValue: string | undefined, settingsValue: unknown): AutoAuthDecision | undefined {
+	const arg = argRaw.trim().toLowerCase();
+	if (arg !== "on" && arg !== "off" && arg !== "toggle" && arg !== "status" && arg !== "") return undefined;
+	const env = resolveAutoAuthorize(envValue, undefined);
+	const envOverridden = env.source === "env";
+	const settingsOn = resolveAutoAuthorize(undefined, settingsValue).enabled;
+	const effectiveNow = envOverridden ? env.enabled : settingsOn;
+	const action: "enable" | "disable" = arg === "toggle" ? (settingsOn ? "disable" : "enable") : arg === "off" ? "disable" : "enable";
+	return { action, argLabel: arg === "" || arg === "status" ? (effectiveNow ? "on" : "off") : arg, effectiveNow, envOverridden };
+}
+
 export type AuthUntil = number | "indefinite" | undefined;
 
 export class AuthState {

@@ -1,11 +1,14 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, writeFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
 	AuthState,
+	resolveAutoAuthorize,
+	decideAutoAuth,
 	appendBlankAutomationHint,
 	BridgeProtocol,
 	CommandClaim,
@@ -1117,7 +1120,9 @@ export default function (pi: ExtensionAPI): void {
 		cleanupAutomationTargetBestEffort();
 	};
 
+	let autoAuthSource: "env" | "settings" | null = null;
 	const authSummary = (): string => {
+		if (authState.until === "indefinite" && autoAuthSource) return `auto-authorized (${autoAuthSource})`;
 		if (authState.until === "indefinite") return "authorized indefinitely";
 		if (typeof authState.until === "number") {
 			const remainingMs = authState.until - Date.now();
@@ -1166,6 +1171,49 @@ export default function (pi: ExtensionAPI): void {
 	const sessionKeyFor = (ctx: ExtensionContext | undefined): string | undefined => {
 		const id = ctx?.sessionManager?.getSessionId?.();
 		return typeof id === "string" && id ? `session:${id}` : undefined;
+	};
+
+	// Read a (possibly nested) key from pi's effective settings. Defensive: settings
+	// shape is user-owned, so a missing manager or non-object section reads as undefined.
+	const getPiSetting = (api: ExtensionAPI, section: string, key: string): unknown => {
+		try {
+			if (typeof api?.getSettings !== "function") return undefined;
+			const section0 = (api.getSettings() as Record<string, unknown> | undefined)?.[section];
+			if (section0 === null || typeof section0 !== "object") return undefined;
+			return (section0 as Record<string, unknown>)[key];
+		} catch {
+			return undefined;
+		}
+	};
+
+	const agentSettingsPath = (): string => {
+		const base = process.env.PI_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+		return join(base, "settings.json");
+	};
+
+	// Persist piChrome.autoAuthorize into the agent settings.json (read-modify-write).
+	// pi has no settings-write extension API, so the command writes the file directly.
+	const writeAutoAuthSetting = async (enabled: boolean): Promise<boolean> => {
+		try {
+			const file = agentSettingsPath();
+			let doc: Record<string, unknown> = {};
+			try {
+				doc = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+			} catch {
+				// Missing or unparsable settings: start from a minimal object rather than
+				// destroying the user's file with garbage content.
+			}
+			const section: Record<string, unknown> = { ...((doc.piChrome as Record<string, unknown> | undefined) ?? {}) };
+			if (enabled) section.autoAuthorize = true;
+			else delete (section as { autoAuthorize?: unknown }).autoAuthorize;
+			const next: Record<string, unknown> = { ...doc, piChrome: section };
+			if (Object.keys(section).length === 0) delete next.piChrome;
+			mkdirSync(dirname(file), { recursive: true });
+			writeFileSync(file, JSON.stringify(next, null, 2) + "\n", "utf8");
+			return true;
+		} catch {
+			return false;
+		}
 	};
 
 	const updateChromeStatus = (ctx: ExtensionContext): void => {
@@ -1277,6 +1325,17 @@ export default function (pi: ExtensionAPI): void {
 		// is stable across reloads, and this handler still holds the same session id.
 		if (authState.rejectStaleSession(sessionKeyFor(ctx), _event?.reason)) {
 			delete globalState[PI_CHROME_AUTH_KEY];
+		}
+		// Auto-authorize mode (opt-in): when configured, every session is granted chrome
+		// control at startup with no interactive confirmation. The grant is deliberately
+		// session-UNSCOPED so the stale-session guard never drops it, and /chrome revoke
+		// still locks the current session (the next session auto-grants again).
+		const auto = resolveAutoAuthorize(process.env.PI_CHROME_AUTO_AUTHORIZE, getPiSetting(pi, "piChrome", "autoAuthorize"));
+		if (auto.enabled && auto.source !== "none" && !authState.isActive(Date.now())) {
+			autoAuthSource = auto.source;
+			authState.authorize("indefinite", undefined);
+			persistAuth();
+			logChromeToolChange("authorized", { label: `auto (config: ${auto.source})`, authorizedUntil: "indefinite" });
 		}
 		// Reestablish in-memory state after a /reload restored the grant on globalThis.
 		if (chromeControlAuthorized()) {
@@ -1481,6 +1540,39 @@ Usage rules:
 		updateChromeStatus(ctx);
 	};
 
+	const autoAuthHandler = async (ctx: ExtensionContext, args: string) => {
+		const settingsValue = getPiSetting(pi, "piChrome", "autoAuthorize");
+		const decision = decideAutoAuth(args, process.env.PI_CHROME_AUTO_AUTHORIZE, settingsValue);
+		if (!decision) {
+			ctx.ui.notify("Unknown autoauth argument. Use: /chrome autoauth [on|off|toggle|status].", "warning");
+			return;
+		}
+		if (args.trim().toLowerCase() === "status" || args.trim() === "") {
+			const envNote = decision.envOverridden ? " (env override PI_CHROME_AUTO_AUTHORIZE)" : "";
+			const persistNote = decision.envOverridden ? "" : " — persisted in settings.json";
+			ctx.ui.notify(`Chrome auto-authorize: ${decision.argLabel}${envNote}. New sessions ${decision.effectiveNow ? "start authorized" : "require /chrome authorize"}${persistNote}.`, "info");
+			return;
+		}
+		const persisted = await writeAutoAuthSetting(decision.action === "enable");
+		if (!persisted) {
+			ctx.ui.notify("Could not write settings.json — autoAuthorize unchanged.", "warning");
+			return;
+		}
+		if (decision.action === "enable" && !authState.isActive(Date.now())) {
+			authState.authorize("indefinite", undefined);
+			persistAuth();
+			autoAuthSource = "settings";
+			activateChromeTools();
+			chromeToolsUsable = true;
+		} else if (decision.action === "disable") {
+			// Turning the MODE off does not revoke an explicit in-session grant; it only
+			// stops future auto-grants. /chrome revoke locks the current session.
+			autoAuthSource = null;
+		}
+		updateChromeStatus(ctx);
+		ctx.ui.notify(`Chrome auto-authorize turned ${decision.action === "enable" ? "ON" : "OFF"}. ${decision.action === "enable" ? "This session is now authorized; future sessions will start authorized." : "Future sessions will require /chrome authorize again (current session unchanged)."}`, "info");
+	};
+
 	const onboardHandler = async (ctx: ExtensionContext) => {
 		const extensionPath = browserExtensionPath();
 		const proceed = await ctx.ui.confirm(
@@ -1628,7 +1720,7 @@ Usage rules:
 
 	pi.registerCommand("chrome", {
 		description:
-			"All pi-chrome controls in one place.\n  /chrome authorize [15m|30m|<minutes>|indefinite] — allow this Pi session to use chrome_* tools.\n  /chrome revoke   — lock Chrome control.\n  /chrome status   — one-line snapshot of connection, auth, and background setting.\n  /chrome doctor   — full health check.\n  /chrome onboard  — install the Chrome companion extension.\n  /chrome history [n|replay <idx>] — per-session chrome_* action log (default 10, max 50) and replay.\n  /chrome background [on|off|status|toggle] — whether pi-chrome runs without focusing Chrome.\nRun with no arguments for an interactive picker that shows current state.",
+			"All pi-chrome controls in one place.\n  /chrome authorize [15m|30m|<minutes>|indefinite] — allow this Pi session to use chrome_* tools.\n  /chrome revoke   — lock Chrome control.\n  /chrome autoauth [on|off|toggle|status] — auto-authorize every new session without confirmation (persists in settings.json).\n  /chrome status   — one-line snapshot of connection, auth, and background setting.\n  /chrome doctor   — full health check.\n  /chrome onboard  — install the Chrome companion extension.\n  /chrome history [n|replay <idx>] — per-session chrome_* action log (default 10, max 50) and replay.\n  /chrome background [on|off|status|toggle] — whether pi-chrome runs without focusing Chrome.\nRun with no arguments for an interactive picker that shows current state.",
 		getArgumentCompletions: (prefix) => {
 			const raw = prefix;
 			const trimmedRight = raw.replace(/\s+$/, "");
@@ -1647,6 +1739,7 @@ Usage rules:
 				candidates = [
 					{ fullValue: "authorize", label: "authorize", description: "Allow this Pi session to use chrome_* tools." },
 					{ fullValue: "revoke", label: "revoke", description: "Lock Chrome control for this Pi session." },
+					{ fullValue: "autoauth", label: "autoauth", description: "Auto-authorize new sessions without /chrome authorize (on|off|toggle|status)." },
 					{ fullValue: "status", label: "status", description: "One-line summary: connection, auth, and background setting." },
 					{ fullValue: "doctor", label: "doctor", description: "Full health check. Tells you if Chrome is connected and what's wrong if it isn't." },
 					{ fullValue: "onboard", label: "onboard", description: "Install the Chrome companion extension (first-time setup)." },
@@ -1688,6 +1781,7 @@ Usage rules:
 			switch (head) {
 				case "authorize": return authorizeHandler(ctx, subArgs);
 				case "revoke": return revokeHandler(ctx);
+				case "autoauth": return autoAuthHandler(ctx, subArgs);
 				case "status": return statusHandler(ctx);
 				case "doctor": return doctorHandler(ctx);
 				case "onboard": return onboardHandler(ctx);
@@ -1702,7 +1796,7 @@ Usage rules:
 					return;
 				}
 				default:
-					ctx.ui.notify(`Unknown subcommand '${head}'. Try: /chrome authorize | revoke | status | doctor | onboard | history | background.`, "warning");
+					ctx.ui.notify(`Unknown subcommand '${head}'. Try: /chrome authorize | revoke | autoauth | status | doctor | onboard | history | background.`, "warning");
 			}
 		},
 	});

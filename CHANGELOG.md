@@ -21,6 +21,23 @@ scrolling tile fallback is gone; a page the debugger cannot capture reports a cl
   skipping every candidate (an AX text node has no computed style of its own, so the rule
   resolved nothing and reported agreement on pages where it had failed to look).
 
+- **Auto-authorize mode (opt-in).** `piChrome.autoAuthorize: true` in settings.json
+  (or `PI_CHROME_AUTO_AUTHORIZE=1`) grants chrome control to every session at
+  startup with no interactive confirmation — built for multi-agent workstations
+  where re-authorizing each fresh session is friction. The grant is indefinite
+  and session-unscoped; `/chrome revoke` still locks the current session, and
+  the next session auto-grants again. `/chrome status` shows
+  `auto-authorized (settings|env)`. Env overrides settings; explicit env off
+  (`PI_CHROME_AUTO_AUTHORIZE=0`) disables even when settings enable it.
+  Manage it without editing files: `/chrome autoauth on|off|toggle|status` —
+  persists to settings.json and applies to the current session immediately.
+  Default behavior is unchanged: locked until `/chrome authorize`.
+- **pi 1.10.0 alignment.** devDependencies now pin the SDK the extension is
+  tested against (`@earendil-works/pi-coding-agent` and `pi-ai` 1.10.0, `typebox`
+  1.3.27), `npm run typecheck` runs `tsc --noEmit` against it, and
+  `test-suite/unit/pi-compat.test.mjs` loads the real entry through jiti and
+  asserts all 105 tools plus `/chrome` register on the current ExtensionAPI.
+
 ## 0.16.0 — 2026-08-30
 
 **The full 75-tool DevTools surface** (`tasks/devtools-gap-report.md`):
