@@ -38,6 +38,39 @@ scrolling tile fallback is gone; a page the debugger cannot capture reports a cl
   `test-suite/unit/pi-compat.test.mjs` loads the real entry through jiti and
   asserts all 105 tools plus `/chrome` register on the current ExtensionAPI.
 
+- **Extension control, raw CDP escape hatch, and the remaining CDP surfaces** (pi-trackers#138).
+  Six new tools close the gap against a raw CDP client, with **no new Chrome permission**
+  (the manifest is unchanged, so no new install warning):
+  - `chrome_extension` lists installed extensions and reloads an unpacked one from disk.
+    Reloading pi-chrome's own companion needs no permission (`chrome.runtime.reload`);
+    reloading another unpacked extension needs `management`, which this build does not
+    request — the tool then returns the manual chrome://extensions steps instead of a silent
+    no-op. Loading a **new** unpacked directory is impossible from an extension: Chrome exposes
+    that only to the chrome://extensions page.
+  - `chrome_cdp` runs one raw DevTools Protocol method on a tab — last resort, gated by the
+    primer, with background mode refusing the methods that raise the Chrome window
+    (`Page.bringToFront`, `Target.activateTarget`, `Browser.setWindowBounds`),
+    binary or >256 KiB results summarised, and a 5 s default / 120 s max deadline.
+  - `chrome_schema` reports which CDP domains this Chrome build supports
+    (`Schema.getDomains`) so the agent proves a domain exists before reaching for raw CDP.
+  - `chrome_clipboard` reads/writes the OS clipboard through the resolved tab, granting the
+    clipboard permission for that origin first and reporting a refusal instead of failing.
+  - `chrome_webauthn` adds and drives a CDP virtual authenticator (passkeys, 2FA, security
+    keys) with credential listing, `setUserVerified` and automatic presence simulation.
+  - `chrome_media` captures the page's media players and their properties, playback events
+    and DRM errors through the CDP Media domain.
+  - `chrome_opfs` lists, reads, writes and deletes files in the Origin Private File System
+    of the resolved tab's origin.
+- **Protected URLs are refused before a tab is opened, and tab management works on them.**
+  `chrome_navigate` to a `chrome://`, `chrome-extension://` or `devtools://` URL used to
+  create a tab and only fail afterwards, stranding that tab where no page tool could read or
+  close it. The destination is now refused up front by name, while `chrome_tab`
+  close/group/ungroup/activate still work on an already-open protected tab (they need only
+  `chrome.tabs`, never page automation).
+- **The primer tells the agent to stay on these tools.** It now forbids shelling out to
+  Playwright/Puppeteer/Selenium and forbids `--remote-debugging-port`, and it marks
+  `chrome_cdp` as a last resort behind `chrome_schema`.
+
 ## 0.16.0 — 2026-08-30
 
 **The full 75-tool DevTools surface** (`tasks/devtools-gap-report.md`):

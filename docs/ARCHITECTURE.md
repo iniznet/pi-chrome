@@ -67,6 +67,20 @@ Auto-authorize is opt-in and off by default: `piChrome.autoAuthorize: true` in s
 overrides settings. `/chrome autoauth on|off|toggle|status` writes the setting and applies it to
 the current session.
 
+## Extension management from the bridge
+
+`chrome_extension` lists installed extensions and reloads an unpacked one from disk. The
+companion reloads **itself** with `chrome.runtime.reload()`, which needs no permission — the
+reload runs after the result is posted, so the caller's next call re-attaches. Reloading **another**
+unpacked extension uses `chrome.management.setEnabled(id, false)` then `(id, true)`, which
+needs the `management` permission; this build does not request it, so the tool returns the
+manual chrome://extensions steps instead. **Loading** a new unpacked directory is impossible from
+an extension: Chrome exposes `developerPrivate` only to the chrome://extensions page.
+
+Chrome refuses extension automation on `chrome://`, `chrome-extension://` and `devtools://`
+tabs, so `chrome_navigate` refuses those destinations before creating a tab, while tab
+management (`chrome_tab` close/group/activate) still works on an already-open protected tab.
+
 ## Unpacked extension choice
 
 `pi-chrome` ships browser extension source as an unpacked folder on purpose:

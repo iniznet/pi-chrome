@@ -97,7 +97,7 @@ test("the real entry evaluates and registers /chrome plus the three lifecycle ev
     .match(/const CHROME_TOOL_NAMES = \[([\s\S]*?)\] as const;/)[1]
     .match(/"[a-z0-9_]+"/g)
     .map((quoted) => quoted.slice(1, -1));
-  assert.equal(declared.length, 105, "CHROME_TOOL_NAMES lists every shipped tool");
+  assert.equal(declared.length, 112, "CHROME_TOOL_NAMES lists every shipped tool");
   assert.deepEqual([...tools.keys()].sort(), [...declared].sort(), "registered tools equal the activation list");
 
   for (const [name, tool] of tools) {

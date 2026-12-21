@@ -89,6 +89,13 @@ import {
 	formatDeviceMatrix,
 	formatMhtml,
 	formatNetworkTls,
+	formatExtensionResult,
+	formatCdpRawResult,
+	formatClipboardResult,
+	formatWebauthnResult,
+	formatMediaResult,
+	formatOpfsResult,
+	formatSchemaResult,
 	recordHistory,
 	safeJson,
 	summarizeParams,
@@ -891,6 +898,11 @@ const eventBreakActionValues = ["set", "remove", "list", "capture"] as const;
 const domBreakActionValues = ["set", "remove", "list", "capture"] as const;
 const virtualTimeActionValues = ["start", "advance", "pause", "reset", "status"] as const;
 const imeActionValues = ["compose", "commit"] as const;
+const extensionActionValues = ["list", "reload"] as const;
+const clipboardActionValues = ["read", "write"] as const;
+const webauthnActionValues = ["enable", "disable", "addAuthenticator", "removeAuthenticator", "listCredentials", "clearCredentials", "setUserVerified", "setAutomaticPresence"] as const;
+const mediaActionValues = ["enable", "disable", "players", "events"] as const;
+const opfsActionValues = ["list", "metadata"] as const;
 const backgroundServiceNameValues = ["backgroundFetch", "backgroundSync", "pushMessaging", "notifications", "paymentHandler", "periodicBackgroundSync"] as const;
 const domBreakTypeValues = ["subtree-modified", "attribute-modified", "node-removed"] as const;
 const deviceMatrixImageFormatValues = ["jpeg", "png"] as const;
@@ -1000,6 +1012,13 @@ const CHROME_TOOL_NAMES = [
 	"chrome_tap",
 	"chrome_scroll",
 	"chrome_upload_file",
+	"chrome_extension",
+	"chrome_cdp",
+	"chrome_clipboard",
+	"chrome_webauthn",
+	"chrome_media",
+	"chrome_opfs",
+	"chrome_schema",
 ] as const;
 const CHROME_TOOL_NAME_SET = new Set<string>(CHROME_TOOL_NAMES);
 
@@ -1392,6 +1411,8 @@ Capability model (important):
 - Input bypasses page CSP because it is injected at browser input layer, not page JavaScript. Chrome may show the “Pi Chrome Connector started debugging this browser” banner while attached.
 - \`chrome_evaluate\` and \`chrome_snapshot\` run in MAIN world via **CDP \`Runtime.evaluate\`**, which is not subject to the page's Content-Security-Policy. They work even on strict-CSP pages (e.g. github.com, many bank/SaaS apps) that block \`'unsafe-eval'\`. \`chrome_navigate initScript\` likewise injects at document_start via CDP and bypasses CSP. \`chrome_screenshot\`, \`chrome_tab\`, and Chrome input also work under any CSP.
 - Input tools return structured details and support \`includeSnapshot=true\` on click/type/fill/key. Use the fresh snapshot to verify state instead of repeating blindly.
+- \`chrome_extension\` lists installed extensions and reloads an unpacked one from disk. Chrome forbids automating chrome:// tabs, so there is no way to read the extensions page itself: page tools refuse a chrome:// destination up front, while \`chrome_tab\` close/group/activate still work on such a tab.
+- \`chrome_cdp\` runs a raw CDP method as a last resort. Prefer the dedicated \`chrome_*\` tools: they validate input, keep input on Chrome's real input layer, and summarise results. \`chrome_schema\` proves a domain exists in this Chrome build before you reach for raw CDP.
 
 Usage rules:
 1. If a chrome_* tool says Chrome control is locked, ask the user to run \`/chrome authorize\` before retrying.
@@ -1402,6 +1423,8 @@ Usage rules:
 6. By default chrome_* tools run in the background without focusing Chrome; pass \`background=false\` or run /chrome background off when the user wants to watch Chrome work.
 7. If you hit a native file-picker or privileged browser prompt gate, tell the user; generic clicks/typing/CSP gates are handled by Chrome input.
 8. Run /chrome doctor when in doubt about connectivity or capabilities.
+9. Use the \`chrome_*\` tools for every browser task. Never shell out to Playwright, Puppeteer, Selenium or a browser driver script, and never start Chrome with \`--remote-debugging-port\`: this bridge already drives the user's signed-in profile, and a second driver fights it for the tab and the debugger attach.
+10. Reach for \`chrome_cdp\` only when no dedicated tool covers the task, and call \`chrome_schema\` first to confirm this Chrome build supports the domain.
 </chrome-profile-bridge>`;
 		return { systemPrompt: event.systemPrompt + primer };
 	});
@@ -4756,6 +4779,173 @@ Usage rules:
 			return { content: [{ type: "text", text: lines.join("\n") }], details: { diff } };
 		},
 	});
+
+	pi.registerTool({
+		name: "chrome_extension",
+		label: "Chrome Extension Control",
+		description:
+			"List installed Chrome extensions (id, name, version, installType, enabled) and reload an unpacked extension from disk. action=reload with no id reloads pi-chrome's own companion (chrome.runtime.reload, no permission needed). Reloading ANOTHER unpacked extension needs the 'management' permission; without it this returns the manual chrome://extensions steps instead of a silent no-op. Loading a NEW unpacked directory is impossible from an extension — Chrome exposes that only to chrome://extensions. Runs via the companion extension; requires /chrome authorize.",
+		promptSnippet: "List installed Chrome extensions and reload an unpacked one from disk.",
+		parameters: Type.Object({
+			action: Type.Optional(StringEnum(extensionActionValues)),
+			id: Type.Optional(Type.String({ description: "Extension id to reload (defaults to this companion extension)." })),
+			host: Type.Optional(Type.String()),
+			port: Type.Optional(Type.Number()),
+		}),
+		async execute(_id, params, signal): Promise<ToolTextResult> {
+			const result = (await authorizedBridgeSend("extension.op", params, 20_000, signal)) as Record<string, unknown>;
+			return { content: [{ type: "text", text: formatExtensionResult(result) }], details: { result: result as Json } };
+		},
+	});
+
+	pi.registerTool({
+		name: "chrome_cdp",
+		label: "Chrome CDP Call",
+		description:
+			"LAST RESORT escape hatch: run one Chrome DevTools Protocol method on a tab (no target = this session's automation tab), e.g. Emulation.setDeviceMetricsOverride, Network.getCookies, DOM.getDocument, Page.printToPDF. Put CDP fields inside params. Nothing is filtered against a safe list: destructive methods run as given. Prefer the dedicated chrome_* tools — they validate inputs, keep input on Chrome's real input layer, and summarise results. Background mode refuses the methods that raise the Chrome window (Page.bringToFront, Target.activateTarget, Browser.setWindowBounds). Binary or >256 KiB results are summarised, never inlined. Runs via the companion extension; requires /chrome authorize.",
+		promptSnippet: "Last-resort raw Chrome DevTools Protocol method against a tab.",
+		parameters: Type.Object({
+			method: Type.String({ description: "CDP method name, e.g. \"Runtime.evaluate\" or \"Emulation.setDeviceMetricsOverride\"." }),
+			params: Type.Optional(Type.Object({}, { additionalProperties: true, description: "CDP parameter object for the method." })),
+			timeoutMs: Type.Optional(Type.Number({ description: "Deadline in milliseconds. Default 5000, max 120000." })),
+			targetId: Type.Optional(Type.String()),
+			urlIncludes: Type.Optional(Type.String()),
+			titleIncludes: Type.Optional(Type.String()),
+			background: Type.Optional(Type.Boolean({ description: "If true (default), refuse the methods that would raise Chrome." })),
+			host: Type.Optional(Type.String()),
+			port: Type.Optional(Type.Number()),
+		}),
+		async execute(_id, params, signal): Promise<ToolTextResult> {
+			const knownKeys = new Set(["method", "params", "timeoutMs", "targetId", "urlIncludes", "titleIncludes", "background", "foreground", "host", "port"]);
+			const unknownKeys = Object.keys(params).filter((key) => !knownKeys.has(key));
+			if (unknownKeys.length > 0) {
+				throw new Error(`chrome_cdp received unknown top-level parameter(s): ${unknownKeys.join(", ")}. Put CDP fields inside "params", e.g. { method: "Runtime.evaluate", params: { expression: "1+1" } }.`);
+			}
+			const timeoutMs = params.timeoutMs ?? 5_000;
+			const result = (await authorizedBridgeSend("cdp.call", withBackground(params), timeoutMs + 2_000, signal)) as Record<string, unknown>;
+			return { content: [{ type: "text", text: formatCdpRawResult(result) }], details: { result: result as Json } };
+		},
+	});
+
+	pi.registerTool({
+		name: "chrome_clipboard",
+		label: "Chrome Clipboard",
+		description:
+			"Read or write the OS clipboard through the resolved tab (navigator.clipboard). action=read returns the text (capped at 100k chars); action=write sets it to text. The tool grants the clipboard permissions for the tab's origin and reports whether the grant landed; a refusal returns the page's error instead of failing. Runs via the companion extension; requires /chrome authorize.",
+		promptSnippet: "Read or write the system clipboard via the resolved tab.",
+		parameters: Type.Object({
+			action: StringEnum(clipboardActionValues),
+			text: Type.Optional(Type.String({ description: "Text to write for action=write." })),
+			targetId: Type.Optional(Type.String()),
+			urlIncludes: Type.Optional(Type.String()),
+			titleIncludes: Type.Optional(Type.String()),
+			background: Type.Optional(Type.Boolean()),
+			host: Type.Optional(Type.String()),
+			port: Type.Optional(Type.Number()),
+		}),
+		async execute(_id, params, signal): Promise<ToolTextResult> {
+			const result = (await authorizedBridgeSend("clipboard.op", withBackground(params), 20_000, signal)) as Record<string, unknown>;
+			return { content: [{ type: "text", text: formatClipboardResult(result) }], details: { result: result as Json } };
+		},
+	});
+
+	pi.registerTool({
+		name: "chrome_webauthn",
+		label: "Chrome WebAuthn Virtual Authenticator",
+		description:
+			"Drive WebAuthn (passkeys, 2FA, security keys) with a CDP virtual authenticator: addAuthenticator / removeAuthenticator / listCredentials / clearCredentials / setUserVerified / setAutomaticPresence / disable / status. Virtual authenticators live in the debugger session (per tab), so they vanish on detach. Use it to test passkey registration and sign-in without a real security key. Runs via the companion extension; requires /chrome authorize.",
+		promptSnippet: "Add and drive a WebAuthn virtual authenticator for passkey/2FA testing.",
+		parameters: Type.Object({
+			action: StringEnum(webauthnActionValues),
+			protocol: Type.Optional(StringEnum(["ctap2", "u2f"] as const)),
+			transport: Type.Optional(StringEnum(["internal", "usb", "nfc", "ble"] as const)),
+			hasResidentKey: Type.Optional(Type.Boolean()),
+			hasUserVerification: Type.Optional(Type.Boolean()),
+			userVerified: Type.Optional(Type.Boolean()),
+			automaticPresenceSimulation: Type.Optional(Type.Boolean()),
+			authenticatorId: Type.Optional(Type.String({ description: "Virtual authenticator id (defaults to the last one created)." })),
+			targetId: Type.Optional(Type.String()),
+			urlIncludes: Type.Optional(Type.String()),
+			titleIncludes: Type.Optional(Type.String()),
+			background: Type.Optional(Type.Boolean()),
+			host: Type.Optional(Type.String()),
+			port: Type.Optional(Type.Number()),
+		}),
+		async execute(_id, params, signal): Promise<ToolTextResult> {
+			const result = (await authorizedBridgeSend("webauthn.op", withBackground(params), 20_000, signal)) as Record<string, unknown>;
+			return { content: [{ type: "text", text: formatWebauthnResult(result) }], details: { result: result as Json } };
+		},
+	});
+
+	pi.registerTool({
+		name: "chrome_media",
+		label: "Chrome Media Players",
+		description:
+			"Capture the page's media players through the CDP Media domain: action=enable arms capture (then play or reload the page), players/events read what was captured — player id, domNodeId, properties (kAudioTracks, kVideoTracks, duration, …), playback events and DRM errors. action=disable stops it. Media events only arrive after enable, and player ids reset on detach. Runs via the companion extension; requires /chrome authorize.",
+		promptSnippet: "Capture and read media players plus playback events/errors (CDP Media).",
+		parameters: Type.Object({
+			action: StringEnum(mediaActionValues),
+			playerId: Type.Optional(Type.String({ description: "Filter to one player id for action=players." })),
+			targetId: Type.Optional(Type.String()),
+			urlIncludes: Type.Optional(Type.String()),
+			titleIncludes: Type.Optional(Type.String()),
+			background: Type.Optional(Type.Boolean()),
+			host: Type.Optional(Type.String()),
+			port: Type.Optional(Type.Number()),
+		}),
+		async execute(_id, params, signal): Promise<ToolTextResult> {
+			const result = (await authorizedBridgeSend("media.op", withBackground(params), 20_000, signal)) as Record<string, unknown>;
+			return { content: [{ type: "text", text: formatMediaResult(result) }], details: { result: result as Json } };
+		},
+	});
+
+	pi.registerTool({
+		name: "chrome_opfs",
+		label: "Chrome OPFS",
+		description:
+			"Read and write the Origin Private File System (OPFS) of the resolved tab's origin: list (entries with size/modified), metadata, read (text, capped), write (create/overwrite a file), delete (file or directory). path is a list of segments below the OPFS root. Runs in the page, so it sees exactly what the app sees there. Runs via the companion extension; requires /chrome authorize.",
+		promptSnippet: "List/read/write/delete OPFS files for the resolved tab's origin.",
+		parameters: Type.Object({
+			action: StringEnum(opfsActionValues),
+			path: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], { description: "Path below the OPFS root, e.g. \"logs/app.txt\" or [\"logs\", \"app.txt\"]." })),
+			text: Type.Optional(Type.String({ description: "Content for action=write." })),
+			recursive: Type.Optional(Type.Boolean({ description: "action=delete: remove a directory and everything inside it." })),
+			maxBytes: Type.Optional(Type.Number({ description: "action=read: byte cap (default 65536)." })),
+			targetId: Type.Optional(Type.String()),
+			urlIncludes: Type.Optional(Type.String()),
+			titleIncludes: Type.Optional(Type.String()),
+			background: Type.Optional(Type.Boolean()),
+			host: Type.Optional(Type.String()),
+			port: Type.Optional(Type.Number()),
+		}),
+		async execute(_id, params, signal): Promise<ToolTextResult> {
+			const result = (await authorizedBridgeSend("opfs.op", withBackground(params), 30_000, signal)) as Record<string, unknown>;
+			return { content: [{ type: "text", text: formatOpfsResult(result) }], details: { result: result as Json } };
+		},
+	});
+
+	pi.registerTool({
+		name: "chrome_schema",
+		label: "Chrome CDP Schema",
+		description:
+			"Ask this Chrome build which CDP domains and versions it supports (Schema.getDomains), or check one domain with action=describe. Use it before chrome_cdp to confirm a domain exists in this Chrome version instead of guessing method names. Runs via the companion extension; requires /chrome authorize.",
+		promptSnippet: "List the CDP domains this Chrome build supports.",
+		parameters: Type.Object({
+			action: Type.Optional(StringEnum(["domains", "describe"] as const)),
+			domain: Type.Optional(Type.String({ description: "Domain name for action=describe (e.g. Network)." })),
+			targetId: Type.Optional(Type.String()),
+			urlIncludes: Type.Optional(Type.String()),
+			titleIncludes: Type.Optional(Type.String()),
+			background: Type.Optional(Type.Boolean()),
+			host: Type.Optional(Type.String()),
+			port: Type.Optional(Type.Number()),
+		}),
+		async execute(_id, params, signal): Promise<ToolTextResult> {
+			const result = (await authorizedBridgeSend("schema.op", withBackground(params), 15_000, signal)) as Record<string, unknown>;
+			return { content: [{ type: "text", text: formatSchemaResult(result) }], details: { result: result as Json } };
+		},
+	});
+
 	}
 
 }

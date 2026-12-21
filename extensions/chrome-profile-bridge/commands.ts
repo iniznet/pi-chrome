@@ -1656,6 +1656,113 @@ export function formatMhtml(result: Record<string, unknown>): string {
 	return `MHTML archive generated (${Math.round((Number(result.base64Length) || 0) * 0.75)} bytes) — written to file.`;
 }
 
+
+// ---------------------------------------------------------------------------
+// Parity batch formatters (pi-trackers#138): extension, raw cdp, clipboard,
+// WebAuthn, Media, OPFS, Schema.
+// ---------------------------------------------------------------------------
+
+export function formatExtensionResult(result: Record<string, unknown>): string {
+	if (result.action === "reload" || result.reloading === true) {
+		if (result.unsupported) {
+			const steps = Array.isArray(result.steps) ? (result.steps as string[]) : [];
+			return `Cannot reload ${String(result.id ?? "?")} programmatically: ${String(result.reason ?? "management permission missing")}\n` + steps.map((s, i) => `  ${i + 1}. ${s}`).join("\n");
+		}
+		if (result.self) return `Reloading the companion extension itself (${String(result.id ?? "")}). ${String(result.note ?? "")}`;
+		return `Reloaded ${String(result.name || result.id || "?")} from disk (${String(result.id ?? "")}) — enabled=${result.enabled ? "true" : "false"}.`;
+	}
+	const list = Array.isArray(result.extensions) ? (result.extensions as Array<Record<string, unknown>>) : [];
+	const lines = [`Installed extensions (${list.length}):`];
+	for (const e of list.slice(0, 60)) {
+		const flags = [String(e.installType ?? "?"), e.enabled ? "enabled" : "disabled"];
+		if (e.isSelf) flags.push("this companion");
+		lines.push(`  ${String(e.id ?? "?")}  ${String(e.name ?? "?")} ${String(e.version ?? "?")}  [${flags.join(", ")}]`);
+	}
+	if (result.managementApi === false) lines.push(`  ${String(result.note ?? "")}`);
+	return truncateText(lines.join("\n"));
+}
+
+export function formatCdpRawResult(result: Record<string, unknown>): string {
+	const header = `CDP ${String(result.method ?? "?")} on tab ${String(result.tabId ?? "?")}`;
+	if (result.truncated) {
+		return truncateText(`${header} — result summarised (${Number(result.chars) || 0} chars).\n${String(result.preview ?? "")}\n${String(result.note ?? "")}`);
+	}
+	let body: string;
+	try { body = JSON.stringify(result.value ?? null, null, 1); } catch { body = String(result.value); }
+	return truncateText(`${header}:\n${body}`);
+}
+
+export function formatClipboardResult(result: Record<string, unknown>): string {
+	if (result.action === "write") {
+		if (result.written) return `Wrote ${Number(result.length) || 0} character(s) to the clipboard${result.granted ? "" : " (permission grant not confirmed)"}.`;
+		return `Clipboard write refused: ${String(result.error ?? "unknown error")}`;
+	}
+	if (result.text === null || result.text === undefined) return `Clipboard read refused: ${String(result.error ?? "unknown error")}`;
+	const text = String(result.text);
+	return `Clipboard (${Number(result.length) || text.length} chars${result.truncated ? ", truncated" : ""}):\n${text}`;
+}
+
+export function formatWebauthnResult(result: Record<string, unknown>): string {
+	if (result.action === "addAuthenticator" || result.protocol) {
+		return `Virtual authenticator added: ${String(result.authenticatorId ?? "?")} (protocol=${String(result.protocol ?? "?")}, transport=${String(result.transport ?? "?")}, residentKey=${result.hasResidentKey ? "yes" : "no"}, userVerification=${result.hasUserVerification ? "yes" : "no"}).`;
+	}
+	if (Array.isArray(result.credentials)) {
+		const creds = result.credentials as Array<Record<string, unknown>>;
+		const lines = [`WebAuthn credentials on ${String(result.authenticatorId ?? "?")} (${creds.length}):`];
+		for (const c of creds.slice(0, 20)) lines.push(`  ${String(c.credentialId ?? "?")} rpId=${String(c.rpId ?? "?")} user=${String(c.userName ?? "-")} resident=${c.isResidentCredential ? "yes" : "no"} signCount=${String(c.signCount ?? "?")}`);
+		return truncateText(lines.join("\n"));
+	}
+	const auths = Array.isArray(result.authenticators) ? (result.authenticators as Array<Record<string, unknown>>) : [];
+	if (result.removed !== undefined) return `Removed virtual authenticator ${String(result.removed)} (${Number(result.count) || 0} left).`;
+	if (result.userVerified !== undefined) return `Virtual authenticator ${String(result.authenticatorId ?? "?")}: isUserVerified=${result.userVerified ? "true" : "false"}.`;
+	if (result.automaticPresenceSimulation !== undefined) return `Virtual authenticator ${String(result.authenticatorId ?? "?")}: automaticPresence=${result.automaticPresenceSimulation ? "on" : "off"}.`;
+	if (result.cleared) return `Credentials cleared on ${String(result.authenticatorId ?? "(none)")}.`;
+	const lines = [`WebAuthn ${result.enabled ? "enabled" : "disabled"} — ${auths.length} virtual authenticator(s).`];
+	for (const a of auths.slice(0, 10)) lines.push(`  ${String(a.authenticatorId ?? "?")} protocol=${String(a.protocol ?? "?")} transport=${String(a.transport ?? "?")}`);
+	if (result.note) lines.push(`  ${String(result.note)}`);
+	return truncateText(lines.join("\n"));
+}
+
+export function formatMediaResult(result: Record<string, unknown>): string {
+	const players = Array.isArray(result.players) ? (result.players as Array<Record<string, unknown>>) : [];
+	const events = Array.isArray(result.events) ? (result.events as Array<Record<string, unknown>>) : [];
+	if (result.action === "enable") return `Media capture armed (${Number(result.players) || 0} player(s) seen). ${String(result.note ?? "")}`;
+	if (result.action === "disable") return `Media capture off (${Number(result.players) || 0} player(s) were tracked).`;
+	if (events.length && !players.length) {
+		const lines = [`Media events (${events.length}):`];
+		for (const e of events.slice(-30)) lines.push(`  ${String(e.direction ?? "?")} player=${String(e.playerId || "-")}`);
+		return truncateText(lines.join("\n"));
+	}
+	if (!result.enabled && !players.length) return `Media capture is off. ${String(result.note ?? "Run chrome_media action=enable first.")}`;
+	const lines = [`Media players (${players.length}) — ${Number(result.eventCount) || 0} event(s) captured:`];
+	for (const p of players.slice(0, 10)) {
+		lines.push(`  player ${String(p.playerId ?? "?")} domNodeId=${String(p.domNodeId ?? "?")} props=${Array.isArray(p.properties) ? (p.properties as unknown[]).length : 0} events=${Array.isArray(p.events) ? (p.events as unknown[]).length : 0} errors=${Array.isArray(p.errors) ? (p.errors as unknown[]).length : 0}`);
+		for (const prop of (Array.isArray(p.properties) ? (p.properties as Array<Record<string, unknown>>) : []).slice(0, 8)) lines.push(`      ${String(prop.name ?? "?")} = ${String(prop.value ?? "")}`);
+	}
+	return truncateText(lines.join("\n"));
+}
+
+export function formatOpfsResult(result: Record<string, unknown>): string {
+	if (result.unsupported) return `OPFS unavailable: ${String(result.reason ?? "not supported here")}`;
+	if (result.error) return `OPFS ${result.notFound ? "not found" : "failed"}: ${String(result.error)}${result.path ? ` (${String(result.path)})` : ""}`;
+	if (result.written !== undefined) return `OPFS wrote ${Number(result.written) || 0} char(s) to ${String(result.path ?? "?")}.`;
+	if (result.deleted) return `OPFS deleted ${String(result.path ?? "?")}${result.recursive ? " (recursive)" : ""}.`;
+	if (result.text !== undefined) return truncateText(`OPFS ${String(result.path ?? "?")} (${Number(result.size) || 0} bytes${result.truncated ? ", truncated" : ""}):\n${String(result.text)}`);
+	if (result.lastModified !== undefined) return `OPFS ${String(result.path ?? "?")}: ${Number(result.size) || 0} bytes, modified ${new Date(Number(result.lastModified)).toISOString()}.`;
+	const entries = Array.isArray(result.entries) ? (result.entries as Array<Record<string, unknown>>) : [];
+	const lines = [`OPFS ${String(result.path ?? "/")} (${entries.length} entr${entries.length === 1 ? "y" : "ies"}${result.capped ? ", capped" : ""}):`];
+	for (const e of entries.slice(0, 100)) lines.push(`  ${e.kind === "directory" ? "dir " : "file"} ${String(e.name ?? "?")}${e.size !== undefined ? ` (${Number(e.size)} bytes)` : ""}`);
+	return truncateText(lines.join("\n"));
+}
+
+export function formatSchemaResult(result: Record<string, unknown>): string {
+	if (result.supported === true) return `CDP domain ${String(result.domain ?? "?")} v${String(result.version ?? "?")} is supported by this Chrome build.`;
+	const domains = Array.isArray(result.domains) ? (result.domains as Array<Record<string, unknown>>) : [];
+	const lines = [`CDP domains supported here (${domains.length}):`];
+	for (const d of domains.slice(0, 120)) lines.push(`  ${String(d.name ?? "?")} v${String(d.version ?? "?")}`);
+	return truncateText(lines.join("\n"));
+}
+
 export function formatNetworkTls(result: Record<string, unknown>): string {
 	const lines = [`TLS certificate info (best-effort)${result.origin ? ` for ${String(result.origin)}` : ""}:`];
 	if (Array.isArray(result.tableNames)) {

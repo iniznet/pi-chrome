@@ -77,7 +77,7 @@ Tool parameters and gotchas are documented inline in Pi.
 
 ---
 
-## DevTools toolset (75 tools)
+## DevTools toolset (82 tools)
 
 pi-chrome is an agent-driven DevTools surface. On top of the existing input /
 screenshot / network / storage core, agents get **75 DevTools-grade
@@ -115,6 +115,18 @@ surfaces. The P0 primitives:
 | `chrome_browser_info` | Browser / OS / UA / command-line fingerprint.
 | `chrome_targets` | Full CDP target intelligence (pages, workers, service workers, extensions) — no attach needed.
 | `chrome_network_initiator_chain` | DevTools-style **request-initiator chain** for any captured request: who triggered it (document → loader → script → call-frame) and, optionally, what it triggered in turn.
+
+Parity batch (pi-trackers#138) — extension control and the last CDP surfaces, no new permission:
+
+| Tool | Purpose |
+| --- | --- |
+| `chrome_extension` | List installed extensions and reload an unpacked one from disk (self-reload needs no permission). |
+| `chrome_cdp` | Last-resort raw Chrome DevTools Protocol method on a tab (background mode refuses window-raising methods). |
+| `chrome_schema` | Which CDP domains this Chrome build supports, before reaching for raw CDP. |
+| `chrome_clipboard` | Read or write the OS clipboard through the resolved tab. |
+| `chrome_webauthn` | Add and drive a virtual authenticator for passkey / 2FA testing. |
+| `chrome_media` | Capture media players, playback events and DRM errors (CDP Media). |
+| `chrome_opfs` | List / read / write / delete Origin Private File System files. |
 
 Most of these tools resolve elements by snapshot uid or CSS selector, and all of
 them honor the usual tab-resolution params (`targetId` / `urlIncludes` /
@@ -199,7 +211,7 @@ If loaded extension is older than installed `pi-chrome`, `/chrome doctor` tells 
 
 `pi-chrome` works best on web-page workflows exposed through DOM, screenshots, tabs, network, console, and Chrome input. It is not full OS automation.
 
-Current limits include native Chrome/OS surfaces, print/save dialogs, permission bubbles, password-manager prompts, cross-origin iframe DOM access, CAPTCHA/bot challenges, passkeys/security keys/biometrics, rich multitouch/pinch/stylus gestures, and arbitrary desktop apps.
+Current limits include native Chrome/OS surfaces, print/save dialogs, permission bubbles, password-manager prompts, cross-origin iframe DOM access, CAPTCHA/bot challenges, real passkeys/security keys (use `chrome_webauthn`'s virtual authenticator instead), rich multitouch/pinch/stylus gestures, and arbitrary desktop apps. Chrome also forbids automating `chrome://` pages — `chrome_extension` covers extension management without reading the extensions page, and loading a **new** unpacked directory always needs the user's click on chrome://extensions.
 
 For strict-CSP pages, `chrome_snapshot`/`chrome_evaluate`/`chrome_wait_for` and Chrome input run through CDP `Runtime.evaluate`, a DevTools protocol command that is **not** subject to the page's Content-Security-Policy — they keep working even on pages that block `'unsafe-eval'`. Screenshot + coordinate input remains a fallback only for exotic locked-down pages where even the CDP path is unusable.
 
