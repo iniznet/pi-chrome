@@ -1773,6 +1773,14 @@ if (chrome.debugger && chrome.debugger.onEvent) {
       recordServiceWorkerEvent(tabId, method, eventParams);
       return;
     }
+    if (method.startsWith("WebAuthn.")) {
+      recordWebauthnEvent(tabId, method, eventParams);
+      return;
+    }
+    if (method.startsWith("Media.")) {
+      recordMediaEvent(tabId, method, eventParams);
+      return;
+    }
     // ---- P2 event branches: tracing / heap / background-service / storage-watch / virtual time ----
     if (method === "Tracing.dataCollected") {
       recordTraceData(tabId, eventParams);
@@ -3264,6 +3272,11 @@ async function handleCommand(command) {
     await persistJournal(journal);
     rememberRecentResult(id, result);
     await postResult({ id, ok: true, result });
+    // extension.op reload=self: re-read the unpacked folder from disk AFTER the result is posted
+    // so the bridge sees the reply and the caller's next call re-attaches automatically.
+    if (command.action === "extension.op" && result && typeof result === "object" && result.reloadAfterResult === true) {
+      setTimeout(() => { try { chrome.runtime.reload(); } catch {} }, 50);
+    }
   } catch (error) {
     // Never journal plain failures (a retried failed command must execute again), but KEEP an
     // interrupted marker written by the timeout handler so a same-id retry is warned instead of
@@ -7694,6 +7707,425 @@ async function chromeA11yAudit(params) {
   return result;
 }
 
+
+// ==========================================================================
+// Parity batch (pi-trackers#138): extension control, raw CDP escape hatch,
+// clipboard, WebAuthn virtual authenticator, Media players, OPFS, Schema.
+// Every one rides the existing debugger/scripting permissions — no manifest
+// change, so no new install warning.
+// ==========================================================================
+
+const EXTENSION_RELOAD_MANUAL_STEPS = [
+  "Open chrome://extensions in the Chrome profile you normally use.",
+  "Find the extension by name or id.",
+  "Click its reload (circular arrow) button.",
+];
+const EXTENSION_RELOAD_PERM_HINT =
+  "Reloading ANOTHER extension needs the 'management' permission, which this build does not request. Reload pi-chrome's own companion with chrome_extension action=reload (no permission needed), or click reload on chrome://extensions.";
+
+const CLIPBOARD_MAX_CHARS = 100_000;
+const OPFS_READ_MAX_BYTES = 1_048_576;
+const OPFS_WRITE_MAX_CHARS = 1_048_576;
+const OPFS_ENTRY_CAP = 500;
+const MEDIA_EVENT_RING_MAX = 500;
+const MEDIA_PLAYER_PROP_CAP = 200;
+const WEBAUTHN_RECENT_CAP = 50;
+const CDP_RAW_DEFAULT_TIMEOUT_MS = 5_000;
+const CDP_RAW_MAX_TIMEOUT_MS = 120_000;
+const CDP_RAW_RESULT_MAX_CHARS = 256 * 1024;
+// Background mode never raises the Chrome window, so these two raw methods are refused.
+const CDP_RAW_BACKGROUND_BLOCKED = new Set(["Page.bringToFront", "Target.activateTarget", "Browser.setWindowBounds"]);
+
+const webauthnPerTab = new Map(); // tabId -> { enabled, authenticators: Map<id, opts>, recent: ring }
+const mediaPerTab = new Map(); // tabId -> { enabled, players: Map<playerId, entry>, events: ring }
+
+// Same call as cdpRaw(), but with a caller-supplied deadline (chrome_cdp timeoutMs, up to 120s).
+function cdpWithTimeout(tabId, method, params, timeoutMs) {
+  const debuggee = attachedTabs.get(tabId)?.debuggee || { tabId };
+  const ms = Math.max(1_000, Math.min(CDP_RAW_MAX_TIMEOUT_MS, Number(timeoutMs) || CDP_RAW_DEFAULT_TIMEOUT_MS));
+  return withTimeout(new Promise((resolve, reject) => {
+    chrome.debugger.sendCommand(debuggee, method, params || {}, (result) => {
+      if (chrome.runtime.lastError) reject(new Error(`${method}: ${chrome.runtime.lastError.message}`));
+      else resolve(result);
+    });
+  }), ms, `CDP ${method}`, async () => {
+    // A hung raw call must not wedge the session: drop the attach so the next call re-attaches.
+    attachedTabs.delete(tabId);
+    try { await chrome.debugger.detach(debuggee); } catch {}
+  });
+}
+
+function extensionInfoSummary(info) {
+  return {
+    id: String(info?.id ?? ""),
+    name: String(info?.name ?? ""),
+    version: String(info?.version ?? ""),
+    enabled: info?.enabled !== false,
+    installType: String(info?.installType ?? "unknown"),
+    type: String(info?.type ?? "extension"),
+    isSelf: info?.id === chrome.runtime.id,
+  };
+}
+
+// extension.op — chrome_extension: list installed extensions and reload one from disk.
+// Self-reload needs no permission (chrome.runtime.reload). Reloading ANOTHER unpacked extension
+// needs the "management" permission; without it the caller gets the manual steps, never a
+// silent no-op. Loading a NEW unpacked directory is impossible from an extension: Chrome exposes
+// developerPrivate only to chrome://extensions.
+async function chromeExtensionOp(params) {
+  const action = String(params.action || "list");
+  const mgmt = chrome.management;
+  if (action === "reload") {
+    const wanted = typeof params.id === "string" && params.id.trim() ? params.id.trim() : chrome.runtime.id;
+    if (wanted === chrome.runtime.id) {
+      return {
+        action: "reload",
+        id: wanted,
+        name: String(chrome.runtime.getManifest()?.name ?? "pi-chrome companion"),
+        self: true,
+        reloading: true,
+        reloadAfterResult: true,
+        note: "The companion extension re-reads its unpacked folder from disk and restarts its service worker. The next call re-attaches automatically.",
+      };
+    }
+    if (!mgmt || typeof mgmt.setEnabled !== "function" || typeof mgmt.get !== "function") {
+      return { action: "reload", id: wanted, reloading: false, unsupported: true, reason: EXTENSION_RELOAD_PERM_HINT, steps: EXTENSION_RELOAD_MANUAL_STEPS };
+    }
+    let info = null;
+    try { info = await mgmt.get(wanted); }
+    catch (error) { throw new Error(`No installed extension with id ${wanted}: ${String(error?.message || error)}`); }
+    if (info && info.installType && info.installType !== "development") {
+      throw new Error(`${String(info.name || wanted)} is not an unpacked (development) extension (installType=${String(info.installType)}); Chrome only reloads unpacked extensions from disk.`);
+    }
+    await mgmt.setEnabled(wanted, false);
+    await mgmt.setEnabled(wanted, true);
+    let after = null;
+    try { after = await mgmt.get(wanted); } catch {}
+    return { action: "reload", id: wanted, name: String(after?.name ?? info?.name ?? ""), self: false, reloading: true, enabled: after ? after.enabled !== false : true };
+  }
+  // action=list
+  const selfSummary = extensionInfoSummary({ id: chrome.runtime.id, name: chrome.runtime.getManifest()?.name ?? "pi-chrome companion", version: chrome.runtime.getManifest()?.version ?? "", enabled: true, installType: "development", type: "extension" });
+  if (!mgmt || typeof mgmt.getAll !== "function") {
+    return { action: "list", extensions: [selfSummary], count: 1, managementApi: false, note: "chrome.management is unavailable, so only the companion extension itself is listed. " + EXTENSION_RELOAD_PERM_HINT };
+  }
+  const all = await mgmt.getAll().catch(() => []);
+  const extensions = (Array.isArray(all) ? all : []).slice(0, 200).map(extensionInfoSummary);
+  return { action: "list", extensions, count: extensions.length, managementApi: true };
+}
+
+// cdp.call — chrome_cdp: one raw CDP method on a tab. Binary payloads and results over 256 KiB
+// are summarised instead of inlined, and background mode refuses the methods that raise the window.
+function summarizeCdpResult(value) {
+  let json;
+  try { json = JSON.stringify(value === undefined ? null : value); } catch { json = undefined; }
+  if (json === undefined) return { truncated: true, chars: 0, preview: "[unserializable result]" };
+  const looksBinary = /^"[A-Za-z0-9+/=]{512,}"$/.test(json);
+  if (!looksBinary && json.length <= CDP_RAW_RESULT_MAX_CHARS) {
+    try { return { value: JSON.parse(json) }; } catch { return { value: null }; }
+  }
+  return {
+    truncated: true,
+    chars: json.length,
+    preview: json.slice(0, 2048),
+    note: "Result reduced: binary payloads and results over 256 KiB are summarised, never inlined.",
+  };
+}
+
+async function chromeCdpCall(params) {
+  const method = String(params.method || "").trim();
+  if (!/^[A-Z][A-Za-z0-9]*\.[A-Za-z][A-Za-z0-9]*$/.test(method)) {
+    throw new Error(`chrome_cdp: method must look like "Domain.method" (e.g. Runtime.evaluate, Emulation.setDeviceMetricsOverride). Got: ${method || "(empty)"}`);
+  }
+  const tab = await getTabByParams(params);
+  await attachDebugger(tab.id);
+  if (!params.foreground && CDP_RAW_BACKGROUND_BLOCKED.has(method)) {
+    throw new Error(`${method} raises the Chrome window, and background mode forbids it. Pass background=false (or run /chrome background off) if bringing Chrome forward is acceptable.`);
+  }
+  const methodParams = params.params && typeof params.params === "object" && !Array.isArray(params.params) ? params.params : {};
+  const timeoutMs = Math.max(1_000, Math.min(CDP_RAW_MAX_TIMEOUT_MS, Number(params.timeoutMs) || CDP_RAW_DEFAULT_TIMEOUT_MS));
+  const value = await cdpWithTimeout(tab.id, method, methodParams, timeoutMs);
+  return { method, tabId: tab.id, ...summarizeCdpResult(value) };
+}
+
+// clipboard.op — chrome_clipboard: read/write the OS clipboard through the resolved tab.
+// navigator.clipboard needs a permission grant for the origin; we grant it for the tab we drive
+// and report the grant state so a refusal is explainable.
+async function chromeClipboardOp(params) {
+  const action = String(params.action || "read");
+  const tab = await getTabByParams(params);
+  await attachDebugger(tab.id);
+  let origin = null;
+  try { origin = new URL(tab.url || "").origin; } catch {}
+  let granted = false;
+  if (origin && origin !== "null") {
+    try {
+      await cdpWithTimeout(tab.id, "Browser.grantPermissions", { origin, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] }, 5_000);
+      granted = true;
+    } catch {}
+  }
+  if (action === "write") {
+    const text = String(params.text ?? "");
+    if (text.length > CLIPBOARD_MAX_CHARS) throw new Error(`chrome_clipboard write: text is ${text.length} chars; the cap is ${CLIPBOARD_MAX_CHARS}.`);
+    const res = await cdpEval(tab.id, `(async () => { try { await navigator.clipboard.writeText(${JSON.stringify(text)}); return { ok: true, length: ${text.length} }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } })()`);
+    const v = res?.result?.value || {};
+    if (!v.ok) return { action, written: false, granted, error: String(v.error || "clipboard write refused") };
+    return { action, written: true, length: text.length, granted };
+  }
+  const res = await cdpEval(tab.id, `(async () => { try { const t = await navigator.clipboard.readText(); return { ok: true, text: t }; } catch (e) { return { ok: false, error: String((e && e.message) || e) }; } })()`);
+  const v = res?.result?.value || {};
+  if (!v.ok) return { action: "read", text: null, granted, error: String(v.error || "clipboard read refused") };
+  const text = String(v.text ?? "");
+  return { action: "read", text: text.slice(0, CLIPBOARD_MAX_CHARS), length: text.length, truncated: text.length > CLIPBOARD_MAX_CHARS, granted };
+}
+
+// webauthn.op — chrome_webauthn: drive WebAuthn with a virtual authenticator (passkey/2FA tests).
+// The authenticator ids are per debugger session, so they are kept per tab and dropped on detach.
+function recordWebauthnEvent(tabId, method, eventParams) {
+  let st = webauthnPerTab.get(tabId);
+  if (!st) { st = { enabled: true, authenticators: new Map(), recent: [] }; webauthnPerTab.set(tabId, st); }
+  ringPush(st.recent, {
+    direction: method.replace("WebAuthn.", ""),
+    authenticatorId: String(eventParams?.authenticatorId ?? ""),
+    credentialId: eventParams?.credential?.credentialId ?? null,
+    isResidentCredential: eventParams?.credential?.isResidentCredential ?? null,
+    timestamp: Date.now(),
+  }, WEBAUTHN_RECENT_CAP);
+}
+
+async function chromeWebauthnOp(params) {
+  const action = String(params.action || "listAuthenticators");
+  const tab = await getTabByParams(params);
+  await attachDebugger(tab.id);
+  let st = webauthnPerTab.get(tab.id);
+  if (!st) { st = { enabled: false, authenticators: new Map(), recent: [] }; webauthnPerTab.set(tab.id, st); }
+  const ensureEnabled = async () => {
+    if (st.enabled) return;
+    await cdpWithTimeout(tab.id, "WebAuthn.enable", { enableUI: false }, 10_000);
+    st.enabled = true;
+  };
+  const authenticatorId = typeof params.authenticatorId === "string" ? params.authenticatorId : (st.authenticators.keys().next().value || "");
+  switch (action) {
+    case "enable":
+      await ensureEnabled();
+      return { enabled: true, authenticators: [...st.authenticators.values()] };
+    case "disable":
+      if (st.enabled) await cdpWithTimeout(tab.id, "WebAuthn.disable", {}, 5_000).catch(() => undefined);
+      st.enabled = false;
+      st.authenticators.clear();
+      return { enabled: false, authenticators: [] };
+    case "addAuthenticator": {
+      await ensureEnabled();
+      const options = {
+        protocol: params.protocol === "u2f" ? "u2f" : "ctap2",
+        transport: ["usb", "nfc", "ble", "internal"].includes(String(params.transport)) ? String(params.transport) : "internal",
+        hasResidentKey: params.hasResidentKey !== false,
+        hasUserVerification: params.hasUserVerification !== false,
+        isUserVerified: params.isUserVerified === true,
+        automaticPresenceSimulation: params.automaticPresenceSimulation !== false,
+      };
+      const res = await cdpWithTimeout(tab.id, "WebAuthn.addVirtualAuthenticator", { options }, 10_000);
+      const id = String(res?.authenticatorId ?? "");
+      if (!id) throw new Error("WebAuthn.addVirtualAuthenticator returned no authenticatorId; the page target may not support virtual authenticators");
+      st.authenticators.set(id, { authenticatorId: id, ...options, createdAt: Date.now() });
+      return { authenticatorId: id, ...options, count: st.authenticators.size };
+    }
+    case "removeAuthenticator": {
+      if (!authenticatorId) throw new Error("chrome_webauthn removeAuthenticator needs authenticatorId (or an existing authenticator)");
+      await cdpWithTimeout(tab.id, "WebAuthn.removeVirtualAuthenticator", { authenticatorId }, 10_000);
+      st.authenticators.delete(authenticatorId);
+      return { removed: authenticatorId, count: st.authenticators.size };
+    }
+    case "listCredentials": {
+      if (!authenticatorId) return { authenticatorId: null, credentials: [], count: 0, note: "No virtual authenticator yet — run chrome_webauthn action=addAuthenticator first." };
+      const res = await cdpWithTimeout(tab.id, "WebAuthn.getCredentials", { authenticatorId }, 10_000);
+      const credentials = Array.isArray(res?.credentials) ? res.credentials : [];
+      return {
+        authenticatorId,
+        credentials: credentials.map((c) => ({
+          credentialId: c?.credentialId ?? "",
+          isResidentCredential: c?.isResidentCredential === true,
+          rpId: c?.rpId ?? null,
+          userName: c?.userName ?? null,
+          userHandle: c?.userHandle ?? null,
+          signCount: typeof c?.signCount === "number" ? c.signCount : null,
+        })),
+        count: credentials.length,
+      };
+    }
+    case "clearCredentials": {
+      if (!authenticatorId) return { authenticatorId: null, cleared: true };
+      await cdpWithTimeout(tab.id, "WebAuthn.clearCredentials", { authenticatorId }, 10_000);
+      return { authenticatorId, cleared: true };
+    }
+    case "setUserVerified": {
+      if (!authenticatorId) throw new Error("chrome_webauthn setUserVerified needs an authenticator");
+      const verified = params.userVerified === true;
+      await cdpWithTimeout(tab.id, "WebAuthn.setUserVerified", { authenticatorId, isUserVerified: verified }, 10_000);
+      return { authenticatorId, userVerified: verified };
+    }
+    case "setAutomaticPresence": {
+      if (!authenticatorId) throw new Error("chrome_webauthn setAutomaticPresence needs an authenticator");
+      const enabled = params.enabled !== false;
+      await cdpWithTimeout(tab.id, "WebAuthn.setAutomaticPresenceSimulation", { authenticatorId, enabled }, 10_000);
+      return { authenticatorId, automaticPresenceSimulation: enabled };
+    }
+    default: {
+      // listAuthenticators / status
+      if (!st.authenticators.size && !st.enabled) {
+        return { enabled: false, authenticators: [], count: 0 };
+      }
+      const list = [...st.authenticators.values()];
+      return { enabled: st.enabled, authenticators: list, count: list.length, recent: st.recent.slice(-10) };
+    }
+  }
+}
+
+
+// media.op — chrome_media: Media domain events (players, properties, playback events, errors).
+function recordMediaEvent(tabId, method, params) {
+  let st = mediaPerTab.get(tabId);
+  if (!st) { st = { enabled: true, players: new Map(), events: [] }; mediaPerTab.set(tabId, st); }
+  const kind = method.replace("Media.", "");
+  const playerId = String(params?.playerId ?? "");
+  if (playerId && (kind === "playerCreated" || kind === "playerPropertiesChanged" || kind === "playerEventsAdded" || kind === "playerErrorsRaised" || kind === "playerMessagesLogged")) {
+    if (!st.players.has(playerId)) {
+      st.players.set(playerId, { playerId, domNodeId: params?.player?.domNodeId ?? null, properties: [], events: [], errors: [], firstSeen: Date.now() });
+    }
+    const entry = st.players.get(playerId);
+    if (Array.isArray(params?.properties)) ringPush(entry.properties, ...params.properties.slice(0, 50).map((p) => ({ name: String(p?.name ?? ""), value: String(p?.value ?? "") })), MEDIA_PLAYER_PROP_CAP);
+    if (Array.isArray(params?.events)) ringPush(entry.events, ...params.events.slice(0, 50).map((e) => ({ name: String(e?.value ?? ""), timestamp: e?.timestamp ?? null })), MEDIA_PLAYER_PROP_CAP);
+    if (params?.error) ringPush(entry.errors, { errorType: String(params.error.errorType ?? ""), code: params.error.code ?? null, message: String(params.error.message ?? "") }, 50);
+  }
+  ringPush(st.events, { direction: kind, playerId, timestamp: Date.now() }, MEDIA_EVENT_RING_MAX);
+}
+
+async function chromeMediaOp(params) {
+  const action = String(params.action || "players");
+  const tab = await getTabByParams(params);
+  await attachDebugger(tab.id);
+  let st = mediaPerTab.get(tab.id);
+  if (action === "enable") {
+    await cdpWithTimeout(tab.id, "Media.enable", {}, 10_000);
+    if (!st) { st = { enabled: true, players: new Map(), events: [] }; mediaPerTab.set(tab.id, st); }
+    st.enabled = true;
+    return { enabled: true, players: st.players.size, note: "Media events are captured until action=disable or the debugger detaches. Play media (or reload the page) to populate players." };
+  }
+  if (action === "disable") {
+    await cdpWithTimeout(tab.id, "Media.disable", {}, 5_000).catch(() => undefined);
+    if (st) st.enabled = false;
+    return { enabled: false, players: st ? st.players.size : 0 };
+  }
+  if (!st) return { enabled: false, players: [], events: [], note: "Media capture is off — run chrome_media action=enable first, then play/reload the page." };
+  if (action === "events") return { enabled: st.enabled, events: st.events.slice(-100), count: st.events.length };
+  const players = [...st.players.values()].map((p) => ({
+    playerId: p.playerId,
+    domNodeId: p.domNodeId,
+    properties: p.properties.slice(-40),
+    events: p.events.slice(-40),
+    errors: p.errors.slice(-10),
+  }));
+  const wanted = typeof params.playerId === "string" && params.playerId ? players.filter((p) => p.playerId === params.playerId) : players;
+  return { enabled: st.enabled, players: wanted.slice(0, 50), count: wanted.length, eventCount: st.events.length };
+}
+
+// opfs.op — chrome_opfs: the Origin Private File System of the resolved tab's origin.
+// Runs in the page (same origin), so it lists/reads/writes exactly what the app sees there.
+async function chromeOpfsOp(params) {
+  const action = String(params.action || "list");
+  const tab = await getTabByParams(params);
+  const parts = Array.isArray(params.path) ? params.path.map(String) : String(params.path || "").split("/").map((s) => s.trim()).filter(Boolean);
+  const maxBytes = Math.max(1, Math.min(OPFS_READ_MAX_BYTES, Number(params.maxBytes) || 65536));
+  const text = typeof params.text === "string" ? params.text : "";
+  if (action === "write" && text.length > OPFS_WRITE_MAX_CHARS) throw new Error(`chrome_opfs write: text is ${text.length} chars; the cap is ${OPFS_WRITE_MAX_CHARS}.`);
+  const recursive = params.recursive === true;
+  const expression = `(async () => {
+    const action = ${JSON.stringify(action)};
+    const parts = ${JSON.stringify(parts)};
+    const maxBytes = ${maxBytes};
+    const entryCap = ${OPFS_ENTRY_CAP};
+    if (!navigator.storage || typeof navigator.storage.getDirectory !== "function") return { unsupported: true, reason: "navigator.storage.getDirectory is unavailable (secure context required)" };
+    const root = await navigator.storage.getDirectory();
+    const parent = parts.slice(0, -1);
+    const leaf = parts[parts.length - 1] || "";
+    const dirOf = async (segments, create) => {
+      let dir = root;
+      for (const seg of segments) dir = await dir.getDirectoryHandle(seg, { create });
+      return dir;
+    };
+    try {
+      if (action === "list") {
+        const dir = await dirOf(parts, false);
+        const entries = [];
+        for await (const [name, handle] of dir.entries()) {
+          if (entries.length >= entryCap) break;
+          const item = { name, kind: handle.kind };
+          if (handle.kind === "file") { try { const f = await handle.getFile(); item.size = f.size; item.lastModified = f.lastModified; item.type = f.type; } catch {} }
+          entries.push(item);
+        }
+        return { unsupported: false, path: parts.join("/") || "/", entries, count: entries.length, capped: entries.length >= entryCap };
+      }
+      if (action === "metadata") {
+        if (!leaf) return { unsupported: false, error: "metadata needs a file path" };
+        const dir = await dirOf(parent, false);
+        const handle = await dir.getFileHandle(leaf);
+        const f = await handle.getFile();
+        return { unsupported: false, path: parts.join("/"), size: f.size, lastModified: f.lastModified, type: f.type };
+      }
+      if (action === "read") {
+        if (!leaf) return { unsupported: false, error: "read needs a file path" };
+        const dir = await dirOf(parent, false);
+        const handle = await dir.getFileHandle(leaf);
+        const f = await handle.getFile();
+        const slice = f.slice(0, maxBytes);
+        const body = await slice.text();
+        return { unsupported: false, path: parts.join("/"), text: body, size: f.size, bytesRead: body.length, truncated: f.size > body.length };
+      }
+      if (action === "write") {
+        if (!leaf) return { unsupported: false, error: "write needs a file path" };
+        const dir = await dirOf(parent, true);
+        const handle = await dir.getFileHandle(leaf, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(${JSON.stringify(text)});
+        await writable.close();
+        return { unsupported: false, path: parts.join("/"), written: ${text.length} };
+      }
+      if (action === "delete") {
+        if (!leaf) return { unsupported: false, error: "delete needs a file or directory path" };
+        const dir = await dirOf(parent, false);
+        await dir.removeEntry(leaf, { recursive: ${recursive === true ? "true" : "false"} });
+        return { unsupported: false, path: parts.join("/"), deleted: true, recursive: ${recursive === true ? "true" : "false"} };
+      }
+      return { unsupported: false, error: "unknown action " + action };
+    } catch (e) {
+      const name = String((e && e.name) || "");
+      return { unsupported: false, error: String((e && e.message) || e), notFound: name === "NotFoundError" };
+    }
+  })()`;
+  const res = await cdpEval(tab.id, expression, { awaitPromise: true });
+  const value = res?.result?.value;
+  if (!value) return { unsupported: false, error: cdpExceptionText(res?.exceptionDetails) || "chrome_opfs got no value from the page" };
+  return { ...value, origin: originOfUrl(tab.url || "") };
+}
+
+// schema.op — chrome_schema: what this Chrome build's CDP actually supports (Schema.getDomains).
+async function chromeSchemaOp(params) {
+  const action = String(params.action || "domains");
+  const tab = await getTabByParams(params);
+  await attachDebugger(tab.id);
+  const res = await cdpWithTimeout(tab.id, "Schema.getDomains", {}, 10_000);
+  const domains = Array.isArray(res?.domains) ? res.domains : [];
+  if (action === "describe") {
+    const want = String(params.domain || "").trim().toLowerCase();
+    if (!want) throw new Error("chrome_schema describe needs a domain name (e.g. Network)");
+    const found = domains.find((d) => String(d?.name || "").toLowerCase() === want);
+    if (!found) throw new Error(`This Chrome build does not expose the CDP domain "${params.domain}". Run chrome_schema action=domains for the supported list.`);
+    return { domain: String(found.name ?? ""), version: String(found.version ?? ""), supported: true };
+  }
+  const names = domains.map((d) => ({ name: String(d?.name ?? ""), version: String(d?.version ?? "") })).sort((a, b) => a.name.localeCompare(b.name));
+  return { domains: names, count: names.length };
+}
+
+
 async function dispatch(action, params) {
   switch (action) {
     case "tab.version":
@@ -7802,24 +8234,25 @@ async function dispatch(action, params) {
     case "tab.activate": {
       // Management actions never auto-create an automation target (createOwnedTarget:false): with
       // no explicit target they act on an owned target if one exists, else error — they must never
-      // fall back to (or spawn a tab just to touch) the user's active tab.
-      const tab = await getTabByParams(params, { createOwnedTarget: false });
+      // fall back to (or spawn a tab just to touch) the user's active tab. allowProtected: tab
+      // management needs only chrome.tabs, so a chrome:// tab stays closable/movable.
+      const tab = await getTabByParams(params, { createOwnedTarget: false, allowProtected: true });
       // activate = make this tab the active one inside its window. Taking the OS foreground needs
       // an explicit focusWindow (pi-trackers#117).
       if (params.focusWindow) await focusWindow(tab);
       return formatTab(await activateTab(tab));
     }
     case "tab.group": {
-      const tab = await getTabByParams(params, { createOwnedTarget: false });
+      const tab = await getTabByParams(params, { createOwnedTarget: false, allowProtected: true });
       return groupTab(tab, params.groupTitle || "Pi", params.groupColor);
     }
     case "tab.ungroup": {
-      const tab = await getTabByParams(params, { createOwnedTarget: false });
+      const tab = await getTabByParams(params, { createOwnedTarget: false, allowProtected: true });
       if (typeof tab.groupId === "number" && tab.groupId >= 0) await chrome.tabs.ungroup(tab.id);
       return formatTab(await chrome.tabs.get(tab.id));
     }
     case "tab.close": {
-      const tab = await getTabByParams(params, { createOwnedTarget: false });
+      const tab = await getTabByParams(params, { createOwnedTarget: false, allowProtected: true });
       await chrome.tabs.remove(tab.id);
       return { closed: tab.id };
     }
@@ -7873,6 +8306,21 @@ async function dispatch(action, params) {
       return chromeBrowserInfo(params);
     case "target.list":
       return chromeTargets(params);
+    // ---- parity batch (pi-trackers#138): extension control, raw CDP, clipboard, WebAuthn, Media, OPFS, Schema ----
+    case "extension.op":
+      return chromeExtensionOp(params);
+    case "cdp.call":
+      return chromeCdpCall(params);
+    case "clipboard.op":
+      return chromeClipboardOp(params);
+    case "webauthn.op":
+      return chromeWebauthnOp(params);
+    case "media.op":
+      return chromeMediaOp(params);
+    case "opfs.op":
+      return chromeOpfsOp(params);
+    case "schema.op":
+      return chromeSchemaOp(params);
     // ---- P1A: Debugger family (M5) + console/exceptions + network deep-dive (M6) ----
     case "debug.breakpoint":
       return chromeBreakpoint(params);
@@ -8283,7 +8731,19 @@ async function formatTab(tab) {
 //     explicit target they operate on an already-owned automation target if one exists, else
 //     throw asking for an explicit target — so e.g. `chrome_tab close` can never silently close
 //     the user's active tab the way it used to, and never spawns a throwaway tab just to close it.
-async function getTabByParams(params, { createOwnedTarget = true, resolution = null } = {}) {
+// Chrome refuses extension automation on these schemes (chrome.tabs works on them, page.* does not).
+function isProtectedAutomationUrl(url) {
+  return /^(chrome|chrome-extension|devtools|edge):\/\//i.test(String(url || ""));
+}
+
+async function getTabByParams(params, { createOwnedTarget = true, resolution = null, allowProtected = false } = {}) {
+  // Refuse a protected DESTINATION before any tab is created, so chrome_navigate never strands a
+  // tab on chrome://extensions that no later page.* call can read (pi-trackers#138).
+  if (!allowProtected && typeof params.url === "string" && isProtectedAutomationUrl(params.url)) {
+    throw new Error(
+      `Chrome blocks extension automation on protected URL: ${params.url} — Chrome does not allow extensions to automate chrome://, chrome-extension:// or devtools:// pages, so no tab was opened.`,
+    );
+  }
   // tab-enumeration: avoid the full chrome.tabs.query({}) when an explicit targetId is given —
   // chrome.tabs.get(id) is a single lookup, and waitFor polls evaluateInTab every 250ms. The
   // full enumeration is only needed for urlIncludes/titleIncludes matching and stale-id listings.
@@ -8337,7 +8797,9 @@ async function getTabByParams(params, { createOwnedTarget = true, resolution = n
   }
   if (!tab?.id) throw new Error("No matching Chrome tab found");
   const url = tab.url || "";
-  if (url.startsWith("chrome://") || url.startsWith("chrome-extension://") || url.startsWith("devtools://")) {
+  // Tab management (`allowProtected`) only needs chrome.tabs, which works on protected tabs —
+  // chrome_tab close must be able to close a chrome:// tab the agent or user opened.
+  if (!allowProtected && isProtectedAutomationUrl(url)) {
     throw new Error(`Chrome blocks extension automation on protected URL: tab=${tab.id} url=${url}`);
   }
   // Tabs Pi interacts with (page.* actions) join this session's group so the user can see exactly
